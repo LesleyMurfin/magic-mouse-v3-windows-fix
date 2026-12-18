@@ -51,7 +51,8 @@ Requires `riley_kg` on `PYTHONPATH` (or installed):
 
 ```bash
 # hardpath-ok — example lab path only; use your own checkout
-export PYTHONPATH="${RILEY_KG_PYTHONPATH:-/data/projects/agents}${PYTHONPATH:+:$PYTHONPATH}"  # hardpath-ok
+export RILEY_KG_ROOT="${RILEY_KG_ROOT:-/path/to/LesleyMurfin/agents}"
+export PYTHONPATH="${RILEY_KG_ROOT}${PYTHONPATH:+:$PYTHONPATH}"
 
 python3 -m riley_kg.cli init --path . --repo owner/name --out-dir .aco
 python3 -m riley_kg.cli sync --path . --db .aco/graph.db
