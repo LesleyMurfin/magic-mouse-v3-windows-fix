@@ -120,11 +120,7 @@ agents: [RunLayerA, RunLayerB, RunLayerC, RunLayerD]
 | File | Role |
 |------|------|
 | [`TEST-MATRIX.md`](./TEST-MATRIX.md) | What to run |
-| [`TEST-RESULTS-A.md`](./TEST-RESULTS-A.md) | Layer A raw |
-| [`TEST-RESULTS-B.md`](./TEST-RESULTS-B.md) | Layer B raw |
-| [`TEST-RESULTS-C.md`](./TEST-RESULTS-C.md) | Layer C raw |
-| [`TEST-RESULTS-D.md`](./TEST-RESULTS-D.md) | Layer D raw |
-| This file | Consolidated comparison |
+| This file (`TEST-RESULTS.md`) | Consolidated comparison (layers A–D) |
 
 ## Bottom line
 
