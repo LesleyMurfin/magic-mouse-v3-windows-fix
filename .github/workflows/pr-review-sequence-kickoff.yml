@@ -1,0 +1,146 @@
+name: pr-review-sequence-kickoff
+
+# Pre-gate 0 actuator: after required CI workflows complete, route green/red.
+# GREEN → arm PR review sequence. RED → developer_agent CI-fix only.
+# NEVER approve. NEVER merge.
+on:
+  workflow_run:
+    workflows:
+      - Docs
+      - Provenance
+      - PowerShell Lint
+    types:
+      - completed
+  workflow_dispatch:
+    inputs:
+      pr_number:
+        description: Pull request number to route (Pre-gate 0)
+        required: true
+        type: string
+      dry_run:
+        description: Skip orca dispatch (labels/comments only)
+        required: false
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+  pull-requests: write
+  actions: read
+  checks: read
+  issues: write
+
+concurrency:
+  group: pr-review-sequence-kickoff-${{ github.event.workflow_run.pull_requests[0].number || inputs.pr_number || github.run_id }}
+  cancel-in-progress: true
+
+jobs:
+  resolve-pr:
+    name: resolve-pr
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      pr_number: ${{ steps.resolve.outputs.pr_number }}
+      tip_sha: ${{ steps.resolve.outputs.tip_sha }}
+      skip: ${{ steps.resolve.outputs.skip }}
+      triggering_conclusion: ${{ steps.resolve.outputs.triggering_conclusion }}
+    steps:
+      - name: Isolate job HOME and disable default kubeconfig
+        run: |
+          set -euo pipefail
+          JOB_HOME="${RUNNER_TEMP}/job-home"
+          mkdir -p "${JOB_HOME}/.kube" "${JOB_HOME}/.docker"
+          KC="${JOB_HOME}/.kube/config"
+          printf '%s\n' \
+            'apiVersion: v1' \
+            'kind: Config' \
+            'clusters: []' \
+            'contexts: []' \
+            'users: []' \
+            'current-context: ""' > "${KC}"
+          {
+            echo "HOME=${JOB_HOME}"
+            echo "KUBECONFIG=${KC}"
+            echo "DOCKER_CONFIG=${JOB_HOME}/.docker"
+            echo "DOCKER_HOST=unix://${RUNNER_TEMP}/docker-socket-disabled"
+          } >> "${GITHUB_ENV}"
+          if KUBECONFIG="${KC}" kubectl config current-context 2>/dev/null; then
+            echo "::error::isolated kubeconfig unexpectedly has a current-context"
+            exit 1
+          fi
+
+      - name: Resolve PR number and tip SHA
+        id: resolve
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          EVENT_NAME: ${{ github.event_name }}
+          PR_FROM_INPUT: ${{ inputs.pr_number }}
+          WR_CONCLUSION: ${{ github.event.workflow_run.conclusion }}
+          WR_HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
+          WR_HEAD_BRANCH: ${{ github.event.workflow_run.head_branch }}
+          WR_PRS_JSON: ${{ toJSON(github.event.workflow_run.pull_requests) }}
+        run: |
+          set -euo pipefail
+
+          SKIP=false
+          PR_NUMBER=""
+          TIP_SHA=""
+          TRIGGERING_CONCLUSION=""
+
+          if [ "${EVENT_NAME}" = "workflow_dispatch" ]; then
+            PR_NUMBER="${PR_FROM_INPUT}"
+            if [ -z "${PR_NUMBER}" ]; then
+              echo "::error::workflow_dispatch requires pr_number"
+              exit 1
+            fi
+            TIP_SHA="$(gh api "repos/${REPO}/pulls/${PR_NUMBER}" --jq .head.sha)"
+            TRIGGERING_CONCLUSION=""
+          else
+            TRIGGERING_CONCLUSION="${WR_CONCLUSION:-}"
+            TIP_SHA="${WR_HEAD_SHA:-}"
+
+            PR_NUMBER="$(printf '%s' "${WR_PRS_JSON}" | jq -r 'if type=="array" and length>0 then .[0].number|tostring else empty end')"
+
+            if [ -z "${PR_NUMBER}" ] && [ -n "${TIP_SHA}" ]; then
+              PR_NUMBER="$(
+                gh api "repos/${REPO}/commits/${TIP_SHA}/pulls" \
+                  --jq '[.[] | select(.state=="open")][0].number // empty' 2>/dev/null || true
+              )"
+            fi
+
+            if [ -z "${PR_NUMBER}" ] && [ -n "${WR_HEAD_BRANCH}" ]; then
+              PR_NUMBER="$(
+                gh api "repos/${REPO}/pulls?state=open&per_page=50" \
+                  --jq --arg b "${WR_HEAD_BRANCH}" --arg s "${TIP_SHA}" \
+                  '[.[] | select(.head.ref==$b or .head.sha==$s)][0].number // empty' 2>/dev/null || true
+              )"
+            fi
+
+            if [ -z "${PR_NUMBER}" ]; then
+              echo "No PR associated with workflow_run — exit soft"
+              SKIP=true
+            fi
+          fi
+
+          {
+            echo "pr_number=${PR_NUMBER}"
+            echo "tip_sha=${TIP_SHA}"
+            echo "skip=${SKIP}"
+            echo "triggering_conclusion=${TRIGGERING_CONCLUSION}"
+          } >> "${GITHUB_OUTPUT}"
+
+          echo "Resolved pr=${PR_NUMBER} tip=${TIP_SHA} skip=${SKIP} conclusion=${TRIGGERING_CONCLUSION}"
+
+  route:
+    name: route-after-ci
+    needs: resolve-pr
+    if: needs.resolve-pr.outputs.skip != 'true' && needs.resolve-pr.outputs.pr_number != ''
+    uses: ./.github/workflows/reusable-pr-review-sequence-kickoff.yml
+    with:
+      pr_number: ${{ needs.resolve-pr.outputs.pr_number }}
+      tip_sha: ${{ needs.resolve-pr.outputs.tip_sha }}
+      ci_workflow_names: "Docs,Provenance,PowerShell Lint"
+      triggering_conclusion: ${{ needs.resolve-pr.outputs.triggering_conclusion }}
+      dry_run: ${{ github.event_name == 'workflow_dispatch' && inputs.dry_run == true }}
+    secrets: inherit
