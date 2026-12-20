@@ -1,0 +1,354 @@
+name: reusable-pr-review-sequence-kickoff
+
+# Consumer-facing route after required CI settles on a PR tip.
+# GREEN → arm sequence (label + marker); optionally dispatch riley_pr_check.
+# RED → CI-fix only (developer_agent Build Execute); never start reviewers.
+# PENDING → wait (exit 0). NEVER approve. NEVER merge.
+on:
+  workflow_call:
+    inputs:
+      pr_number:
+        description: Pull request number
+        required: true
+        type: string
+      tip_sha:
+        description: PR head SHA to evaluate (empty = resolve from PR)
+        required: false
+        type: string
+        default: ""
+      ci_workflow_names:
+        description: CSV of required CI workflow names (match workflow name:)
+        required: false
+        type: string
+        default: "pytest,pr-review-lifecycle"
+      triggering_conclusion:
+        description: Optional conclusion of the triggering workflow_run
+        required: false
+        type: string
+        default: ""
+      dry_run:
+        description: When true, post comments/labels only; skip orca dispatch
+        required: false
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+  pull-requests: write
+  actions: read
+  checks: read
+  issues: write
+
+jobs:
+  route:
+    name: route-after-ci
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Isolate job HOME and disable default kubeconfig
+        run: |
+          set -euo pipefail
+          JOB_HOME="${RUNNER_TEMP}/job-home"
+          mkdir -p "${JOB_HOME}/.kube" "${JOB_HOME}/.docker"
+          KC="${JOB_HOME}/.kube/config"
+          printf '%s\n' \
+            'apiVersion: v1' \
+            'kind: Config' \
+            'clusters: []' \
+            'contexts: []' \
+            'users: []' \
+            'current-context: ""' > "${KC}"
+          {
+            echo "HOME=${JOB_HOME}"
+            echo "KUBECONFIG=${KC}"
+            echo "DOCKER_CONFIG=${JOB_HOME}/.docker"
+            echo "DOCKER_HOST=unix://${RUNNER_TEMP}/docker-socket-disabled"
+          } >> "${GITHUB_ENV}"
+          if KUBECONFIG="${KC}" kubectl config current-context 2>/dev/null; then
+            echo "::error::isolated kubeconfig unexpectedly has a current-context"
+            exit 1
+          fi
+
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+          # Prefer PR tip when known so sequence CLI matches head.
+          ref: ${{ inputs.tip_sha != '' && inputs.tip_sha || github.sha }}
+
+      - name: Resolve PR + tip and route green/red/pending
+        id: route
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          PR_NUMBER: ${{ inputs.pr_number }}
+          TIP_SHA_IN: ${{ inputs.tip_sha }}
+          CI_WORKFLOW_NAMES: ${{ inputs.ci_workflow_names }}
+          TRIGGERING_CONCLUSION: ${{ inputs.triggering_conclusion }}
+          DRY_RUN: ${{ inputs.dry_run }}
+          GITHUB_SERVER_URL: ${{ github.server_url }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+          GITHUB_RUN_ID: ${{ github.run_id }}
+        run: |
+          set -euo pipefail
+
+          if [ -z "${PR_NUMBER}" ]; then
+            echo "No PR number — nothing to route"
+            exit 0
+          fi
+
+          PR_JSON="$(gh api "repos/${REPO}/pulls/${PR_NUMBER}")"
+          DRAFT="$(printf '%s' "${PR_JSON}" | jq -r '.draft')"
+          TIP_SHA="${TIP_SHA_IN}"
+          if [ -z "${TIP_SHA}" ]; then
+            TIP_SHA="$(printf '%s' "${PR_JSON}" | jq -r '.head.sha')"
+          fi
+          HEAD_REF="$(printf '%s' "${PR_JSON}" | jq -r '.head.ref')"
+          HTML_URL="$(printf '%s' "${PR_JSON}" | jq -r '.html_url')"
+
+          echo "PR #${PR_NUMBER} draft=${DRAFT} tip=${TIP_SHA} ref=${HEAD_REF}"
+
+          if [ "${DRAFT}" = "true" ]; then
+            echo "Draft PR — skip kickoff"
+            exit 0
+          fi
+
+          RUN_URL="${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}"
+          COMMENT_FILE="${RUNNER_TEMP}/pr-seq-kickoff-comment.md"
+          ACTIVE_MARKER="<!-- pr-review-sequence:active tip=${TIP_SHA} -->"
+          CI_FIX_MARKER="<!-- pr-review-sequence:ci-fix tip=${TIP_SHA} -->"
+          SPEC_FILE="${RUNNER_TEMP}/pr-seq-kickoff-spec.md"
+
+          ensure_label() {
+            local name="$1" color="$2" desc="$3"
+            if ! gh api "repos/${REPO}/labels/${name}" >/dev/null 2>&1; then
+              gh api --method POST "repos/${REPO}/labels" \
+                -f name="${name}" -f color="${color}" -f description="${desc}" >/dev/null || true
+            fi
+          }
+
+          label_add() {
+            local name="$1" color="$2" desc="$3"
+            ensure_label "${name}" "${color}" "${desc}"
+            printf '{"labels":["%s"]}\n' "${name}" \
+              | gh api --method POST "repos/${REPO}/issues/${PR_NUMBER}/labels" --input - >/dev/null || true
+          }
+
+          label_remove() {
+            local name="$1"
+            # URL-encode colon labels
+            local enc
+            enc="$(printf '%s' "${name}" | jq -sRr @uri)"
+            gh api --method DELETE "repos/${REPO}/issues/${PR_NUMBER}/labels/${enc}" >/dev/null 2>&1 || true
+          }
+
+          post_comment_file() {
+            gh api --method POST "repos/${REPO}/issues/${PR_NUMBER}/comments" \
+              -F "body=@${COMMENT_FILE}" >/dev/null
+          }
+
+          comments_have_marker() {
+            local marker="$1"
+            gh api "repos/${REPO}/issues/${PR_NUMBER}/comments" --paginate \
+              --jq '.[].body' 2>/dev/null | grep -Fq "${marker}"
+          }
+
+          # --- Parse required workflow names ---
+          IFS=',' read -r -a WANT_NAMES <<< "${CI_WORKFLOW_NAMES}"
+          WANT=()
+          for n in "${WANT_NAMES[@]}"; do
+            n="$(printf '%s' "${n}" | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')"
+            [ -n "${n}" ] && WANT+=("${n}")
+          done
+
+          RUNS_JSON="$(gh api "repos/${REPO}/actions/runs?head_sha=${TIP_SHA}&per_page=50" || echo '{"workflow_runs":[]}')"
+
+          ROUTE="success"
+          FAIL_NAMES=()
+          PENDING_NAMES=()
+          SEEN=()
+
+          while IFS=$'\t' read -r wname status conclusion; do
+            [ -z "${wname}" ] && continue
+            match=0
+            for want in "${WANT[@]}"; do
+              if [ "${wname}" = "${want}" ]; then match=1; break; fi
+            done
+            [ "${match}" = "0" ] && continue
+            SEEN+=("${wname}")
+            if [ "${status}" != "completed" ]; then
+              PENDING_NAMES+=("${wname}")
+              ROUTE="pending"
+            elif [ "${conclusion}" = "success" ] || [ "${conclusion}" = "skipped" ] || [ "${conclusion}" = "neutral" ]; then
+              :
+            else
+              FAIL_NAMES+=("${wname}:${conclusion}")
+              ROUTE="fail"
+            fi
+          done < <(printf '%s' "${RUNS_JSON}" | jq -r '.workflow_runs[]? | [.name, .status, (.conclusion // "")] | @tsv')
+
+          for want in "${WANT[@]}"; do
+            found=0
+            if [ "${#SEEN[@]}" -gt 0 ]; then
+              for s in "${SEEN[@]}"; do
+                if [ "${s}" = "${want}" ]; then found=1; break; fi
+              done
+            fi
+            if [ "${found}" = "0" ]; then
+              PENDING_NAMES+=("${want}:missing")
+              if [ "${ROUTE}" = "success" ]; then ROUTE="pending"; fi
+            fi
+          done
+
+          if [ -n "${TRIGGERING_CONCLUSION}" ]; then
+            case "${TRIGGERING_CONCLUSION}" in
+              success|skipped|neutral) ;;
+              failure|cancelled|timed_out|startup_failure|action_required)
+                FAIL_NAMES+=("trigger:${TRIGGERING_CONCLUSION}")
+                ROUTE="fail"
+                ;;
+            esac
+          fi
+
+          echo "route=${ROUTE} fail=${FAIL_NAMES[*]:-} pending=${PENDING_NAMES[*]:-}"
+
+          # --- PENDING ---
+          if [ "${ROUTE}" = "pending" ]; then
+            echo "Required CI still pending on tip — wait for next workflow_run"
+            exit 0
+          fi
+
+          # --- FAIL: CI-fix only ---
+          if [ "${ROUTE}" = "fail" ]; then
+            if comments_have_marker "${CI_FIX_MARKER}"; then
+              echo "Idempotent: ci-fix marker already present for tip=${TIP_SHA}"
+              exit 0
+            fi
+
+            label_add "ci:fix-needed" "D93F0B" "Required CI red — developer_agent CI-fix only"
+            label_add "pr-sequence:ci-fix" "B60205" "PR review sequence blocked on CI fix"
+            label_remove "pr-sequence:armed"
+
+            {
+              printf '%s\n' "Pre-gate 0: CI **red** on tip \`${TIP_SHA}\` — review agents **not** started."
+              printf '\n'
+              printf '%s\n' "Failing / blocked checks:"
+              for f in "${FAIL_NAMES[@]}"; do
+                printf '%s\n' "- \`${f}\`"
+              done
+              printf '\n'
+              printf '%s\n' "Dispatch path: **developer_agent Build Execute** — **FIX CI only** on branch \`${HEAD_REF}\`."
+              printf '%s\n' "Prompt: \`agents/developer_agent/prompts/build-execute.md\` (TDD). Do **not** start the review sequence. Push fixes; exit when CI green on tip."
+              printf '\n'
+              printf '%s\n' "PR: ${HTML_URL}"
+              printf 'run: %s\n' "${RUN_URL}"
+              printf '\n'
+              printf '%s\n' "${CI_FIX_MARKER}"
+              printf '%s\n' "This workflow never approves and never merges."
+            } > "${COMMENT_FILE}"
+            post_comment_file
+
+            if [ "${DRY_RUN}" = "true" ]; then
+              echo "dry_run: skip orca CI-fix dispatch"
+              exit 0
+            fi
+
+            if command -v orca >/dev/null 2>&1; then
+              {
+                printf '%s\n' "# Contract: CI-fix only (Pre-gate 0 red)"
+                printf '%s\n' "Repo: ${REPO}"
+                printf '%s\n' "PR: #${PR_NUMBER} (${HTML_URL})"
+                printf '%s\n' "Branch: ${HEAD_REF}"
+                printf '%s\n' "Tip SHA: ${TIP_SHA}"
+                printf '%s\n' "Role: developer_agent Build Execute"
+                printf '%s\n' "Prompt: agents/developer_agent/prompts/build-execute.md"
+                printf '%s\n' "Scope: ONLY fix required CI / red checks on this PR tip. TDD."
+                printf '%s\n' "Do NOT start review-sequence agents. Do NOT merge. Do NOT approve."
+                printf '%s\n' "Push fixes to ${HEAD_REF}. Done when required CI is green on the new tip."
+                printf '%s\n' "Failing: ${FAIL_NAMES[*]}"
+              } > "${SPEC_FILE}"
+              if orca orchestration task-create --help >/dev/null 2>&1; then
+                orca orchestration task-create --spec-file "${SPEC_FILE}" --json \
+                  || orca orchestration task-create --spec "$(cat "${SPEC_FILE}")" --json \
+                  || echo "::warning::orca task-create failed; labels+comment remain for factory tick"
+              else
+                echo "orca present but task-create unavailable — labels+comment for factory tick"
+              fi
+            else
+              echo "orca not on runner — labels pr-sequence:ci-fix + comment for factory tick"
+            fi
+            exit 0
+          fi
+
+          # --- SUCCESS: arm sequence ---
+          if comments_have_marker "${ACTIVE_MARKER}"; then
+            echo "Idempotent: active marker already present for tip=${TIP_SHA}"
+            label_add "pr-sequence:armed" "0E8A16" "CI green — PR review sequence armed"
+            exit 0
+          fi
+
+          label_remove "ci:fix-needed"
+          label_remove "pr-sequence:ci-fix"
+          label_add "pr-sequence:armed" "0E8A16" "CI green — PR review sequence armed"
+
+          CLI_NOTE="sequence CLI not on branch yet — soft skip state artifact"
+          mkdir -p artifacts
+          if [ -f scripts/pr_review_sequence_cli.py ]; then
+            PYTHON_BIN="$(command -v python3.12 || command -v python3)"
+            if printf '%s\n' "{\"tip_sha\":\"${TIP_SHA}\"}" \
+              | "${PYTHON_BIN}" scripts/pr_review_sequence_cli.py init \
+              | tee artifacts/pr-review-sequence-state.json; then
+              CLI_NOTE="state artifact: pr-review-sequence-state"
+            fi
+          fi
+
+          {
+            printf '%s\n' "Pre-gate 0: CI **green** on tip \`${TIP_SHA}\` — starting **PR_REVIEW_SEQUENCE**."
+            printf '%s\n' "gate1 CI satisfied · next: **riley_pr_check**"
+            printf '\n'
+            printf '%s\n' "${CLI_NOTE}"
+            printf 'run: %s\n' "${RUN_URL}"
+            printf 'PR: %s\n' "${HTML_URL}"
+            printf '\n'
+            printf '%s\n' "${ACTIVE_MARKER}"
+            printf '%s\n' "Label: \`pr-sequence:armed\`"
+            printf '%s\n' "This workflow never approves and never merges."
+          } > "${COMMENT_FILE}"
+          post_comment_file
+
+          if [ "${DRY_RUN}" = "true" ]; then
+            echo "dry_run: skip orca first-gate dispatch"
+            exit 0
+          fi
+
+          if command -v orca >/dev/null 2>&1; then
+            {
+              printf '%s\n' "# Contract: first review gate after CI green (Pre-gate 0)"
+              printf '%s\n' "Repo: ${REPO}"
+              printf '%s\n' "PR: #${PR_NUMBER} (${HTML_URL})"
+              printf '%s\n' "Branch: ${HEAD_REF}"
+              printf '%s\n' "Tip SHA: ${TIP_SHA}"
+              printf '%s\n' "Gate: riley_pr_check (sequence gate 2; gate 1 CI satisfied by Pre-gate 0)"
+              printf '%s\n' "Prompt: agents/riley_pr_check/prompts/pr-check-invoke.md"
+              printf '%s\n' "SSOT: agents/common/PR_REVIEW_SEQUENCE.md"
+              printf '%s\n' "One reviewing agent only. Do NOT merge. Do NOT approve beyond pack rules."
+              printf '%s\n' "Do NOT start other gates until this gate PASS."
+            } > "${SPEC_FILE}"
+            if orca orchestration task-create --help >/dev/null 2>&1; then
+              orca orchestration task-create --spec-file "${SPEC_FILE}" --json \
+                || orca orchestration task-create --spec "$(cat "${SPEC_FILE}")" --json \
+                || echo "::warning::orca task-create failed; left pr-sequence:armed for factory tick"
+            else
+              echo "orca present but task-create unavailable — left pr-sequence:armed"
+            fi
+          else
+            echo "orca not on runner — left pr-sequence:armed for factory tick"
+          fi
+
+      - name: Upload sequence state artifact
+        if: hashFiles('artifacts/pr-review-sequence-state.json') != ''
+        uses: actions/upload-artifact@v4
+        with:
+          name: pr-review-sequence-state
+          path: artifacts/pr-review-sequence-state.json
+          if-no-files-found: ignore
+          retention-days: 14
