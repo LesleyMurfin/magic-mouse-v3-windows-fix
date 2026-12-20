@@ -92,7 +92,19 @@ No Elasticsearch, no Java daemon, no process on `:9200` / `:8009` is required fo
 
 ## SOP
 
-### Step 0 — Help
+### Step 0 — Refresh graph (fail-open)
+
+Before any blast-radius / callers query:
+
+```bash
+# optional env
+[ -f .aco/env.sh ] && source .aco/env.sh
+bash scripts/aco_graph_sync.sh || true
+```
+
+Hooks also refresh on commit/merge/checkout. Missing riley_kg or timeout → continue with `rg`/`git`.
+
+### Step 0b — Help
 
 If args are only `--help` / `help`, print this skill's Contract + Commands sections and **STOP**.
 

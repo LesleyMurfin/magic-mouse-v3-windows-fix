@@ -1,0 +1,7 @@
+#!/usr/bin/env bash
+# ACO: refresh .aco/graph.db after merge (fail-open).
+ROOT="$(git rev-parse --show-toplevel 2>/dev/null)" || exit 0
+SYNC="${ROOT}/scripts/aco_graph_sync.sh"
+[[ -x "$SYNC" ]] || [[ -f "$SYNC" ]] || exit 0
+bash "$SYNC" --quiet || true
+exit 0

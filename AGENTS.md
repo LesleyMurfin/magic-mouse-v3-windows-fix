@@ -203,3 +203,20 @@ Populate from the real run. Chat narrative alone is not enough for ingest. If a 
 - Do not push directly to `main`.
 - Do not claim a `.sys` was built or signed unless the artifact and hash are produced in-session.
 - DCO: every commit must include `Signed-off-by:`.
+
+<!-- ACO-KIT-AGENTS-BEGIN -->
+## ACO structural triage (managed)
+
+Offline-first code-graph triage. No daemons. Jev optional and fail-open.
+
+1. **Env:** `source .aco/env.sh` when present (sets `RILEY_KG_ROOT` / `PYTHONPATH`).
+2. **Refresh graph before queries:** `bash scripts/aco_graph_sync.sh` (fail-open; hooks also refresh on commit/merge/checkout).
+3. **Prefer local graph:**
+   - `python3 -m riley_kg.cli blast-radius --db .aco/graph.db <file>`
+   - `python3 -m riley_kg.cli callers --db .aco/graph.db <symbol>`
+   - If graph/CLI missing, empty, or stalled → use `rg`/`git`. Never block on the graph.
+4. **Skill / prompt:** `.ai/skills/aco-triage/` · `.aco/ACO-TRIAGE-PROMPT.txt`
+5. **PR reviews MUST end with one fenced** `json aco-triage-run` **object** (full required fields).
+6. **Never commit** `.aco/graph.db`, `graph.db-*`, wal/shm, `graph.json`, or `.aco/sync.log`.
+7. **Jev:** optional fail-open. Offline: `JEV_DISABLED=1`. Unset/unreachable Jev never fails triage.
+<!-- ACO-KIT-AGENTS-END -->

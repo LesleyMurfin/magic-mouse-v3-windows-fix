@@ -76,4 +76,5 @@ docs/research/
 .aco/graph.db-shm
 .aco/graph.json
 .aco/manifest.json
+.aco/sync.log
 # ACO-KIT-END
